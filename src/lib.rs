@@ -2,6 +2,7 @@ use egui::{Align, Color32, Context, Id, IdMap, LayerId, Order, Rect, Sense, Ui, 
 
 /// Internal state for the scroll area, persisted between frames.
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 struct ScrollState {
     /// Cached heights of items by their ID.
     heights: IdMap<f32>,
@@ -10,9 +11,34 @@ struct ScrollState {
     last_width: f32,
     /// The index of the first visible item.
     first_visible_index: usize,
-    /// Pending request to jump to a specific index.
     jump_to_index: Option<usize>,
+    jump_to_bottom: bool,
 }
+
+impl ScrollState {
+    fn load(ctx: &Context, id: Id) -> Self {
+        #[cfg(feature = "persistence")]
+        {
+            ctx.data_mut(|d| d.get_persisted(id)).unwrap_or_default()
+        }
+        #[cfg(not(feature = "persistence"))]
+        {
+            ctx.data(|d| d.get_temp(id)).unwrap_or_default()
+        }
+    }
+
+    fn save(self, ctx: &Context, id: Id) {
+        #[cfg(feature = "persistence")]
+        {
+            ctx.data_mut(|d| d.insert_persisted(id, self));
+        }
+        #[cfg(not(feature = "persistence"))]
+        {
+            ctx.data_mut(|d| d.insert_temp(id, self));
+        }
+    }
+}
+
 
 /// A virtual scroll area that robustly handles items with varying and unknown heights.
 ///
@@ -78,13 +104,27 @@ impl<'a> RobustVirtualScroll<'a> {
         self
     }
 
+    /// Clear cached heights and reset state.
+    pub fn clear_cache(ctx: &Context, id: Id) {
+        ctx.data_mut(|d| d.remove::<ScrollState>(id));
+    }
+
     /// Programmatically jump to a specific item index.
     pub fn jump_to(ctx: &Context, id: Id, index: usize) {
-        let mut state = ctx
-            .data(|d| d.get_temp::<ScrollState>(id))
-            .unwrap_or_default();
+        let mut state = ScrollState::load(ctx, id);
         state.jump_to_index = Some(index);
-        ctx.data_mut(|d| d.insert_temp(id, state));
+        state.save(ctx, id);
+        ctx.request_repaint();
+    }
+
+    /// Jump to the bottom of the list
+    pub fn jump_to_bottom(ctx: &Context, id: Id) {
+        let mut state = ScrollState::load(ctx, id);
+
+        state.jump_to_bottom = true;
+        state.jump_to_index = None;
+
+        state.save(ctx, id);
         ctx.request_repaint();
     }
 
@@ -106,9 +146,7 @@ impl<'a> RobustVirtualScroll<'a> {
         ItemUiFn: FnMut(&mut Ui, usize),
     {
         let avail_width = ui.available_width();
-        let mut state = ui
-            .ctx()
-            .data_mut(|d| d.get_temp_mut_or_default::<ScrollState>(self.id).clone());
+        let mut state = ScrollState::load(ui.ctx(), self.id);
 
         // Invalidate cache if width changes significantly, as text wrapping changes height.
         if (state.last_width - avail_width).abs() > 1.0 {
@@ -169,6 +207,24 @@ impl<'a> RobustVirtualScroll<'a> {
                 let rect = response.response.rect;
                 let real_height = rect.height() + ui.spacing().item_spacing.y;
 
+                // --- DEBUG VISUALIZATION START ---
+                #[cfg(debug_assertions)]
+                {
+                    if ui.input(|i| i.modifiers.alt) {
+                        let painter = ui.painter();
+                        painter.rect_stroke(rect, 0.0, (1.0, Color32::RED), egui::StrokeKind::Middle);
+
+                        let cached = state.heights.get(&item_id).copied().unwrap_or(-1.0);
+                        painter.text(
+                            rect.right_top(),
+                            egui::Align2::RIGHT_TOP,
+                            format!("Idx: {}\nReal: {:.1}\nCache: {:.1}", i, real_height, cached),
+                            egui::FontId::monospace(10.0),
+                            Color32::YELLOW,
+                        );
+                    }
+                }
+
                 if state.jump_to_index == Some(i) {
                     ui.scroll_to_rect(rect, Some(Align::TOP));
                     state.jump_to_index = None;
@@ -184,6 +240,11 @@ impl<'a> RobustVirtualScroll<'a> {
         // Spacer after visible items
         let bottom_item_y = y_offsets.get(end_index).unwrap_or(&total_estimated_height);
         ui.add_space((total_estimated_height - bottom_item_y).max(0.0));
+
+        if state.jump_to_bottom {
+            ui.scroll_to_cursor(Some(Align::BOTTOM));
+            state.jump_to_bottom = false;
+        }
 
         // 4. Background measurement (Smart Caching).
         // If we haven't measured everything, measure a batch of unmeasured items off-screen.
@@ -234,7 +295,7 @@ impl<'a> RobustVirtualScroll<'a> {
         state.first_visible_index = start_index;
 
         // Persist state
-        ui.ctx().data_mut(|d| d.insert_temp(self.id, state));
+        state.save(ui.ctx(), self.id);
 
         if changed_heights {
             ui.ctx().request_repaint();
@@ -242,111 +303,99 @@ impl<'a> RobustVirtualScroll<'a> {
     }
 
     fn render_anchors(
-        &self,
-        ui: &mut Ui,
-        clip_rect: Rect,
-        y_offsets: &[f32],
-        total_estimated_height: f32,
-        state: &mut ScrollState,
-    ) {
-        let foreground_layer_id = LayerId::new(Order::Foreground, self.id);
-        let painter = ui.ctx().layer_painter(foreground_layer_id);
+            &self,
+            ui: &mut Ui,
+            clip_rect: Rect,
+            y_offsets: &[f32],
+            total_estimated_height: f32,
+            state: &mut ScrollState,
+        ) {
+            let foreground_layer_id = LayerId::new(Order::Foreground, self.id);
+            let painter = ui.ctx().layer_painter(foreground_layer_id);
 
-        let style = ui.style();
-        let scroll_style = &style.spacing.scroll;
+            let style = ui.style();
+            let scroll_style = &style.spacing.scroll;
+            let is_floating = scroll_style.floating;
 
-        let bar_width = scroll_style.bar_width;
-        let bar_inner_margin = scroll_style.bar_inner_margin;
-        let floating_width = scroll_style.floating_width;
-        let is_floating = scroll_style.floating;
+            let content_right_edge = ui.max_rect().right();
+            let outer_margin = scroll_style.bar_outer_margin;
+            // let inner_margin = scroll_style.bar_inner_margin;
 
-        let right_edge = clip_rect.right();
-        let visible_height = clip_rect.height();
-        let bar_right = right_edge - bar_inner_margin;
+            // Right edge of the scrollbar itself (regardless of width)
+            let bar_right_edge = if is_floating {
+                // Floating bar is drawn INSIDE the content (with margin from the edge)
+                content_right_edge - outer_margin
+            } else {
+                // TODO: probably broken rn
+                content_right_edge - outer_margin
+            };
 
-        // Calculate hitbox for scrollbar interaction
-        let interact_radius = style.interaction.interact_radius;
-        let hit_width = if is_floating {
-            bar_width + bar_inner_margin + interact_radius
-        } else {
-            bar_width
-        };
+            let target_width = scroll_style.bar_width;
+            let min_width = if is_floating { scroll_style.floating_width } else { target_width };
 
-        let scroll_hit_rect = Rect::from_min_max(
-            egui::pos2(right_edge - hit_width, clip_rect.top()),
-            clip_rect.right_bottom(),
-        );
-
-        let scroll_hovered = ui.rect_contains_pointer(scroll_hit_rect);
-        let show_full = scroll_hovered || !is_floating;
-
-        let opacity = ui.ctx().animate_bool_with_time(
-            self.id.with("anchor_anim"),
-            show_full,
-            style.animation_time,
-        );
-
-        if opacity <= 0.0 && is_floating {
-            return;
-        }
-
-        // Calculate dynamic width based on animation
-        let current_bar_width = if is_floating {
-            egui::lerp(floating_width..=bar_width, opacity)
-        } else {
-            bar_width
-        };
-
-        // Precise X position calculation to match the visual scroll bar.
-        let ppt = ui.ctx().pixels_per_point();
-        let physical_pixel = 1.0 / ppt;
-        let marker_x = bar_right - current_bar_width + physical_pixel * 1.6;
-
-        let current_marker_width = current_bar_width;
-
-        // Use a child UI on the foreground layer to handle interactions.
-        let mut anchor_ui = ui.new_child(UiBuilder::new().layer_id(foreground_layer_id));
-
-        // We set the clip rect to the entire content area. This ensures that even if the
-        // scrollbar is technically outside the current UI's clip_rect (common with non-floating
-        // scrollbars), we can still capture interactions on the anchors.
-        anchor_ui.set_clip_rect(ui.ctx().content_rect());
-
-        for &idx in &self.anchor_indices {
-            if idx >= y_offsets.len() {
-                continue;
-            }
-
-            let item_y = y_offsets[idx];
-            let relative_y = item_y / total_estimated_height;
-            let screen_y = clip_rect.top() + relative_y * visible_height;
-
-            let marker_rect = Rect::from_center_size(
-                egui::pos2(marker_x, screen_y),
-                egui::vec2(current_marker_width, 4.0),
+            let detect_rect = Rect::from_min_max(
+                egui::pos2(bar_right_edge - target_width - style.interaction.interact_radius, clip_rect.top()),
+                egui::pos2(bar_right_edge + style.interaction.interact_radius, clip_rect.bottom()),
             );
 
-            let marker_id = self.id.with("anchor").with(idx);
-            let response = anchor_ui.interact(marker_rect.expand(2.0), marker_id, Sense::click());
+            let hovered = ui.rect_contains_pointer(detect_rect);
 
-            if response.clicked() {
-                state.jump_to_index = Some(idx);
-                ui.ctx().request_repaint();
+            let t = ui.ctx().animate_bool_with_time(
+                self.id.with("anim_width"),
+                hovered || !is_floating,
+                style.animation_time
+            );
+
+            if is_floating && t <= 0.0 && min_width <= 0.0 {
+                return;
             }
 
-            let mut color = self.anchor_color;
-            if response.hovered() {
-                color = Color32::WHITE;
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                if let Some(tooltip_fn) = &self.anchor_tooltip {
-                    response.on_hover_ui(|ui| {
-                        ui.label(tooltip_fn(idx));
-                    });
+            // Current scrollbar width
+            let current_width = egui::lerp(min_width..=target_width, t);
+
+            // rendering
+            let screen_rect = ui.ctx().screen_rect();
+            let mut anchor_ui = ui.new_child(UiBuilder::new().layer_id(foreground_layer_id));
+            anchor_ui.set_clip_rect(Rect::from_min_max(
+                 egui::pos2(screen_rect.left(), clip_rect.top()),
+                 egui::pos2(screen_rect.right(), clip_rect.bottom())
+            ));
+
+            let visible_height = clip_rect.height();
+
+            for &idx in &self.anchor_indices {
+                if idx >= y_offsets.len() { continue; }
+
+                let item_y = y_offsets[idx];
+                let relative_y = item_y / total_estimated_height;
+
+                if !relative_y.is_finite() { continue; }
+
+                let screen_y = clip_rect.top() + relative_y * visible_height;
+                let marker_rect = Rect::from_min_max(
+                    egui::pos2(bar_right_edge - current_width, screen_y - 2.0),
+                    egui::pos2(bar_right_edge, screen_y + 2.0),
+                );
+
+                // Interactivity
+                let marker_id = self.id.with("anchor").with(idx);
+                let response = anchor_ui.interact(marker_rect.expand(2.0), marker_id, Sense::click());
+
+                if response.clicked() {
+                    state.jump_to_index = Some(idx);
+                    ui.ctx().request_repaint();
                 }
-            }
 
-            let visual_opacity = if is_floating { opacity } else { 1.0 };
-            painter.rect_filled(marker_rect, 2.0, color.gamma_multiply(visual_opacity));
+                let mut color = self.anchor_color;
+                if response.hovered() {
+                    color = Color32::WHITE;
+                    if let Some(tooltip_fn) = &self.anchor_tooltip {
+                        response.on_hover_ui(|ui| { ui.label(tooltip_fn(idx)); });
+                    }
+                }
+
+                let alpha = if is_floating { t } else { 1.0 };
+                painter.rect_filled(marker_rect, 2.0, color.gamma_multiply(alpha));
+            }
         }
-    }
 }

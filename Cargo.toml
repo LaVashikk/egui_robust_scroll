@@ -2,7 +2,7 @@
 name = "egui_robust_scroll"
 version = "0.1.0"
 edition = "2024"
-authors = ["Lucas Meurer"]
+authors = ["laVashik"]
 repository = "https://github.com/LaVashikk/egui_robust_scroll"
 license = "MIT"
 description = "A virtual list widget for egui, with better support for variable height items."
@@ -11,10 +11,15 @@ keywords = ["egui", "virtual_list", "list", "ui"]
 
 [dependencies]
 egui = "0.33"
+serde = { version = "1", optional = true, features = ["derive"] }
 web-time = "1"
 
 
 [dev-dependencies]
 eframe = "0.33.0"
 rand = "0.9.0"
-# egui_commonmark = "0.22"
+
+[features]
+default = []
+serde = ["dep:serde", "egui/serde"]
+persistence = ["serde", "egui/persistence"]
